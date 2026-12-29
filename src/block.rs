@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{sha256_hex, verify_signature, Address, Keypair};
+use crate::crypto::{sha256_bytes, sha256_hex, verify_signature, Address, Keypair};
 use crate::error::{ChainError, ChainResult};
 use crate::tx::Transaction;
 
@@ -31,32 +31,41 @@ pub struct Block {
 }
 
 impl Block {
-    /// Computes a binary Merkle root. Leaves are the SHA-256 transaction hashes,
-    /// parents hash their two concatenated hex children (Bitcoin-style, with the
-    /// odd leaf duplicated at each level).
+    /// Computes a domain-separated binary Merkle root following RFC 6962:
+    /// - Leaf hash:     `SHA-256(0x00 || tx_hash_hex)`
+    /// - Internal node: `SHA-256(0x01 || left_hash || right_hash)`
+    /// - Odd nodes are promoted without duplication (mitigates CVE-2012-2459).
     pub fn compute_tx_root(transactions: &[Transaction]) -> ChainResult<String> {
         if transactions.is_empty() {
             return Ok(sha256_hex(b""));
         }
-        let mut level: Vec<String> = transactions
+        let mut level: Vec<[u8; 32]> = transactions
             .iter()
-            .map(|tx| tx.hash())
+            .map(|tx| {
+                let hash_hex = tx.hash()?;
+                let mut buf = Vec::with_capacity(1 + hash_hex.len());
+                buf.push(0x00);
+                buf.extend_from_slice(hash_hex.as_bytes());
+                Ok(sha256_bytes(&buf))
+            })
             .collect::<ChainResult<Vec<_>>>()?;
+
         while level.len() > 1 {
-            if level.len() % 2 == 1 {
-                let last = level.last().cloned().unwrap_or_default();
-                level.push(last);
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let (pairs, rem) = level.as_chunks::<2>();
+            for pair in pairs {
+                let mut buf = [0u8; 65];
+                buf[0] = 0x01;
+                buf[1..33].copy_from_slice(&pair[0]);
+                buf[33..65].copy_from_slice(&pair[1]);
+                next.push(sha256_bytes(&buf));
             }
-            let mut next = Vec::with_capacity(level.len() / 2);
-            for pair in level.as_chunks::<2>().0 {
-                let mut combined = String::with_capacity(pair[0].len() + pair[1].len());
-                combined.push_str(&pair[0]);
-                combined.push_str(&pair[1]);
-                next.push(sha256_hex(combined.as_bytes()));
+            if let Some(odd) = rem.first() {
+                next.push(*odd);
             }
             level = next;
         }
-        Ok(level.remove(0))
+        Ok(hex::encode(level[0]))
     }
 
     pub fn new(
@@ -214,5 +223,18 @@ mod tests {
         let kp = Keypair::from_secret_bytes(&[5u8; 32]);
         let block = Block::new(1, "0".repeat(64), 10, kp.address(), Vec::new()).unwrap();
         assert_eq!(block.verify_signature(), Err(ChainError::InvalidSignature));
+    }
+
+    #[test]
+    fn rfc6962_merkle_root_prevents_cve_2012_2459_duplication() {
+        let kp = Keypair::from_secret_bytes(&[6u8; 32]);
+        let to = Keypair::from_secret_bytes(&[7u8; 32]).address();
+        let a = Transaction::new_signed(&kp, "c".into(), to.clone(), 1, 0, 0, 1).unwrap();
+        let b = Transaction::new_signed(&kp, "c".into(), to.clone(), 2, 0, 1, 2).unwrap();
+        let c = Transaction::new_signed(&kp, "c".into(), to, 3, 0, 2, 3).unwrap();
+
+        let root_abc = Block::compute_tx_root(&[a.clone(), b.clone(), c.clone()]).unwrap();
+        let root_abcc = Block::compute_tx_root(&[a, b, c.clone(), c]).unwrap();
+        assert_ne!(root_abc, root_abcc);
     }
 }

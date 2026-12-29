@@ -2,6 +2,7 @@ pub mod block;
 pub mod consensus;
 pub mod crypto;
 pub mod error;
+pub mod pow;
 pub mod pq;
 pub mod state;
 pub mod tx;
