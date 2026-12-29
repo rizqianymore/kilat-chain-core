@@ -8,12 +8,16 @@ use crate::error::{ChainError, ChainResult};
 pub type PublicKeyBytes = [u8; 32];
 pub type SignatureBytes = [u8; 64];
 
-pub const ADDRESS_PREFIX: &str = "klt0";
+pub const ADDRESS_PREFIX: &str = crate::bech32m::BECH32M_HRP;
+/// Legacy pre-Bech32m encoding: `klt0` + 32 bytes of lowercase hex.
+pub const LEGACY_ADDRESS_PREFIX: &str = "klt0";
 pub const ADDRESS_BYTES: usize = 32;
 
-/// 32-byte account address encoded as `klt0` + lowercase hex string in JSON.
-/// Deserialization validates the address and normalizes it to lowercase so
-/// that every `Address` held in memory is byte-for-byte comparable.
+/// 32-byte account address encoded as a checksummed Bech32m string (`klt1...`).
+/// Deserialization also accepts the legacy `klt0<hex>` form and normalizes
+/// everything to the canonical `klt1` encoding, so every `Address` held in
+/// memory is byte-for-byte comparable while old keystores and configs still
+/// parse.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Address(pub String);
@@ -27,21 +31,34 @@ impl<'de> Deserialize<'de> for Address {
 
 impl Address {
     pub fn from_pubkey_bytes(pubkey: &[u8; 32]) -> Self {
-        Self(format!("{ADDRESS_PREFIX}{}", hex::encode(pubkey)))
+        // Encoded from a fixed 32-byte input, so the bit conversion cannot fail.
+        Self(
+            crate::bech32m::encode_klt1(pubkey)
+                .expect("bech32m encoding of 32 bytes is infallible"),
+        )
     }
 
+    /// Parses a Bech32m `klt1...` address, a legacy `klt0<hex>` address, or a
+    /// bare 64-character hex key, and returns the canonical Bech32m form.
     pub fn from_hex(s: &str) -> ChainResult<Self> {
-        let lower = s.trim().to_ascii_lowercase();
-        let raw = lower.strip_prefix(ADDRESS_PREFIX).unwrap_or(&lower);
-        let bytes = hex::decode(raw).map_err(|e| ChainError::InvalidAddress(e.to_string()))?;
-        if bytes.len() != ADDRESS_BYTES {
-            return Err(ChainError::InvalidAddress(format!(
-                "expected {ADDRESS_BYTES} bytes, got {}",
-                bytes.len()
-            )));
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(ChainError::InvalidAddress("empty address".into()));
         }
-        // Re-encode from the decoded bytes so odd hex casing cannot linger.
-        Ok(Self(format!("{ADDRESS_PREFIX}{}", hex::encode(bytes))))
+        let lower = trimmed.to_ascii_lowercase();
+        let bytes: [u8; ADDRESS_BYTES] = if lower.starts_with("klt1") {
+            // Pass the original so Bech32m mixed-case detection can run.
+            crate::bech32m::decode_klt1(trimmed)?
+        } else {
+            let raw = lower.strip_prefix(LEGACY_ADDRESS_PREFIX).unwrap_or(&lower);
+            let decoded =
+                hex::decode(raw).map_err(|e| ChainError::InvalidAddress(e.to_string()))?;
+            let len = decoded.len();
+            decoded.try_into().map_err(|_| {
+                ChainError::InvalidAddress(format!("expected {ADDRESS_BYTES} bytes, got {len}"))
+            })?
+        };
+        Ok(Self::from_pubkey_bytes(&bytes))
     }
 
     pub fn as_str(&self) -> &str {
@@ -49,7 +66,13 @@ impl Address {
     }
 
     pub fn to_bytes(&self) -> ChainResult<[u8; 32]> {
-        let raw = self.0.strip_prefix(ADDRESS_PREFIX).unwrap_or(&self.0);
+        if self.0.starts_with("klt1") {
+            return crate::bech32m::decode_klt1(&self.0);
+        }
+        let raw = self
+            .0
+            .strip_prefix(LEGACY_ADDRESS_PREFIX)
+            .unwrap_or(&self.0);
         let bytes = hex::decode(raw).map_err(|e| ChainError::InvalidAddress(e.to_string()))?;
         bytes
             .try_into()
@@ -179,14 +202,28 @@ mod tests {
     fn address_roundtrip_is_normalized() {
         let kp = Keypair::from_secret_bytes(&[3u8; 32]);
         let addr = kp.address();
+        assert!(addr.as_str().starts_with("klt1"));
+        assert_eq!(Address::from_hex(addr.as_str()).unwrap(), addr);
+        // Mixed case Bech32m input normalizes to the canonical lowercase string.
         let upper = addr.as_str().to_ascii_uppercase();
         assert_eq!(Address::from_hex(&upper).unwrap(), addr);
+        // The checksum catches a single-character typo.
+        let mut typo: Vec<char> = addr.as_str().chars().collect();
+        let last = typo.len() - 1;
+        typo[last] = if typo[last] == 'q' { 'p' } else { 'q' };
+        let typo: String = typo.into_iter().collect();
+        assert!(Address::from_hex(&typo).is_err());
 
-        let raw_hex = addr.as_str().trim_start_matches(ADDRESS_PREFIX);
-        let no_prefix = Address::from_hex(raw_hex).unwrap();
-        assert_eq!(no_prefix, addr);
+        // Legacy klt0<hex> and bare hex still parse to the same canonical bytes.
+        let raw_hex = hex::encode(kp.public_key_bytes());
+        assert_eq!(Address::from_hex(&raw_hex).unwrap(), addr);
+        assert_eq!(
+            Address::from_hex(&format!("{LEGACY_ADDRESS_PREFIX}{raw_hex}")).unwrap(),
+            addr
+        );
 
         assert!(Address::from_hex("klt0deadbeef").is_err());
+        assert_eq!(addr.to_bytes().unwrap(), kp.public_key_bytes());
     }
 
     #[test]

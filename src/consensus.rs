@@ -48,6 +48,7 @@ impl PoAConsensus {
 mod tests {
     use super::*;
     use crate::crypto::Keypair;
+    use crate::state::State;
 
     fn setup(n: usize) -> (Vec<Keypair>, PoAConsensus) {
         let keys: Vec<Keypair> = (0..n)
@@ -79,14 +80,30 @@ mod tests {
     #[test]
     fn rejects_out_of_turn_proposer() {
         let (keys, consensus) = setup(2);
-        let wrong = Block::new_signed(1, "0".repeat(64), 1, &keys[0], Vec::new()).unwrap();
+        let wrong = Block::new_signed(
+            1,
+            "0".repeat(64),
+            State::new().compute_state_root(),
+            1,
+            &keys[0],
+            Vec::new(),
+        )
+        .unwrap();
         assert_eq!(
             consensus.verify_proposer(&wrong),
             Err(ChainError::UnauthorizedProposer(
                 keys[0].address().to_string()
             ))
         );
-        let right = Block::new_signed(1, "0".repeat(64), 1, &keys[1], Vec::new()).unwrap();
+        let right = Block::new_signed(
+            1,
+            "0".repeat(64),
+            State::new().compute_state_root(),
+            1,
+            &keys[1],
+            Vec::new(),
+        )
+        .unwrap();
         assert!(consensus.verify_proposer(&right).is_ok());
     }
 }

@@ -1,3 +1,4 @@
+pub mod bech32m;
 pub mod block;
 pub mod consensus;
 pub mod crypto;
@@ -84,8 +85,8 @@ pub use block::{Block, BlockHeader};
 pub use consensus::PoAConsensus;
 pub use crypto::{ct_eq, Address, Keypair, PublicKeyBytes, SignatureBytes};
 pub use error::{ChainError, ChainResult};
-pub use state::{Account, State};
-pub use tx::Transaction;
+pub use state::{verify_state_proof, Account, State, StateProof};
+pub use tx::{MultisigPolicy, Transaction, TxBuilder};
 
 #[cfg(test)]
 mod tests {

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{sha256_bytes, sha256_hex, verify_signature, Address, Keypair};
 use crate::error::{ChainError, ChainResult};
+use crate::state::State;
 use crate::tx::Transaction;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -9,6 +10,10 @@ pub struct BlockHeader {
     pub height: u64,
     pub prev_hash: String,
     pub tx_root: String,
+    /// RFC 6962 Merkle root over the account table *after* this block is
+    /// applied (including the subsidy). Light clients can verify balances
+    /// against it without downloading the chain.
+    pub state_root: String,
     pub timestamp: u64,
     pub proposer: Address,
 }
@@ -71,6 +76,7 @@ impl Block {
     pub fn new(
         height: u64,
         prev_hash: String,
+        state_root: String,
         timestamp: u64,
         proposer: Address,
         transactions: Vec<Transaction>,
@@ -80,6 +86,7 @@ impl Block {
             height,
             prev_hash,
             tx_root,
+            state_root,
             timestamp,
             proposer,
         };
@@ -92,9 +99,11 @@ impl Block {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_signed(
         height: u64,
         prev_hash: String,
+        state_root: String,
         timestamp: u64,
         validator: &Keypair,
         transactions: Vec<Transaction>,
@@ -102,6 +111,7 @@ impl Block {
         let mut block = Self::new(
             height,
             prev_hash,
+            state_root,
             timestamp,
             validator.address(),
             transactions,
@@ -111,8 +121,28 @@ impl Block {
         Ok(block)
     }
 
-    pub fn genesis(timestamp: u64, proposer: Address) -> ChainResult<Self> {
-        Self::new(0, "0".repeat(64), timestamp, proposer, Vec::new())
+    pub fn genesis(timestamp: u64, proposer: Address, state_root: String) -> ChainResult<Self> {
+        Self::new(
+            0,
+            "0".repeat(64),
+            state_root,
+            timestamp,
+            proposer,
+            Vec::new(),
+        )
+    }
+
+    /// Verifies that `state` (the post-state of this block) matches the
+    /// authenticated `state_root` in the header.
+    pub fn verify_state_root(&self, state: &State) -> ChainResult<()> {
+        let expected = state.compute_state_root();
+        if self.header.state_root != expected {
+            return Err(ChainError::InvalidStateRoot {
+                expected,
+                actual: self.header.state_root.clone(),
+            });
+        }
+        Ok(())
     }
 
     pub fn verify_signature(&self) -> ChainResult<()> {
@@ -166,11 +196,23 @@ impl Block {
 mod tests {
     use super::*;
 
+    fn empty_state_root() -> String {
+        State::new().compute_state_root()
+    }
+
     #[test]
     fn signed_block_verifies_and_detects_tampering() {
         let validator = Keypair::from_secret_bytes(&[1u8; 32]);
-        let genesis = Block::genesis(100, validator.address()).unwrap();
-        let b1 = Block::new_signed(1, genesis.hash.clone(), 105, &validator, Vec::new()).unwrap();
+        let genesis = Block::genesis(100, validator.address(), empty_state_root()).unwrap();
+        let b1 = Block::new_signed(
+            1,
+            genesis.hash.clone(),
+            empty_state_root(),
+            105,
+            &validator,
+            Vec::new(),
+        )
+        .unwrap();
 
         assert!(b1.verify_integrity(Some(&genesis)).is_ok());
         assert!(b1.verify_signature().is_ok());
@@ -194,8 +236,16 @@ mod tests {
     #[test]
     fn timestamp_must_not_move_backwards() {
         let validator = Keypair::from_secret_bytes(&[2u8; 32]);
-        let genesis = Block::genesis(1_000, validator.address()).unwrap();
-        let old = Block::new_signed(1, genesis.hash.clone(), 999, &validator, Vec::new()).unwrap();
+        let genesis = Block::genesis(1_000, validator.address(), empty_state_root()).unwrap();
+        let old = Block::new_signed(
+            1,
+            genesis.hash.clone(),
+            empty_state_root(),
+            999,
+            &validator,
+            Vec::new(),
+        )
+        .unwrap();
         assert_eq!(
             old.verify_integrity(Some(&genesis)),
             Err(ChainError::InvalidTimestamp {
@@ -221,7 +271,15 @@ mod tests {
     #[test]
     fn unsigned_block_fails_signature_check() {
         let kp = Keypair::from_secret_bytes(&[5u8; 32]);
-        let block = Block::new(1, "0".repeat(64), 10, kp.address(), Vec::new()).unwrap();
+        let block = Block::new(
+            1,
+            "0".repeat(64),
+            empty_state_root(),
+            10,
+            kp.address(),
+            Vec::new(),
+        )
+        .unwrap();
         assert_eq!(block.verify_signature(), Err(ChainError::InvalidSignature));
     }
 
@@ -236,5 +294,25 @@ mod tests {
         let root_abc = Block::compute_tx_root(&[a.clone(), b.clone(), c.clone()]).unwrap();
         let root_abcc = Block::compute_tx_root(&[a, b, c.clone(), c]).unwrap();
         assert_ne!(root_abc, root_abcc);
+    }
+
+    #[test]
+    fn state_root_is_bound_into_the_header_hash() {
+        let validator = Keypair::from_secret_bytes(&[8u8; 32]);
+        let root = empty_state_root();
+        let block =
+            Block::new_signed(1, "0".repeat(64), root.clone(), 10, &validator, Vec::new()).unwrap();
+        assert_eq!(block.header.state_root, root);
+
+        let mut tampered = block.clone();
+        tampered.header.state_root = "f".repeat(64);
+        tampered.hash = tampered.header.hash().unwrap();
+        // The header hash changed, so the proposer signature no longer matches.
+        assert_eq!(
+            tampered.verify_signature(),
+            Err(ChainError::InvalidSignature)
+        );
+        assert!(tampered.verify_state_root(&State::new()).is_err());
+        assert!(block.verify_state_root(&State::new()).is_ok());
     }
 }

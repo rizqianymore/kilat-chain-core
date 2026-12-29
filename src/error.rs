@@ -26,6 +26,10 @@ pub enum ChainError {
     ZeroAmount,
     #[error("transaction timestamp {timestamp} outside accepted window (now {now})")]
     TxTimestampOutOfRange { timestamp: u64, now: u64 },
+    #[error("transaction is time-locked until {unlock_time} (block timestamp {current})")]
+    TxLocked { unlock_time: u64, current: u64 },
+    #[error("invalid multisig policy: {0}")]
+    InvalidMultisig(String),
     #[error("mempool is full")]
     MempoolFull,
     #[error("block exceeds maximum transaction count ({max})")]
@@ -42,6 +46,8 @@ pub enum ChainError {
     InvalidBlockHash,
     #[error("invalid tx root")]
     InvalidTxRoot,
+    #[error("invalid state root: expected {expected}, got {actual}")]
+    InvalidStateRoot { expected: String, actual: String },
     #[error("unauthorized proposer {0}")]
     UnauthorizedProposer(String),
     #[error("node has no validator signing key")]
